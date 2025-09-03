@@ -1,0 +1,166 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Two-tier serverless image-processing pipeline with S3 event notifications,
+  Lambda functions, SQS queue, and SNS topic for processing workflow.
+
+Resources:
+  # IAM Role for both Lambda functions
+  PhotoProcessorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: PhotoProcessorRole
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: S3AccessPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                Resource: !Sub "arn:aws:s3:::${AWS::StackName}-source-bucket-${AWS::AccountId}/*"
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:PutObjectAcl
+                Resource: !Sub "arn:aws:s3:::${AWS::StackName}-destination-bucket-${AWS::AccountId}/*"
+        - PolicyName: SQSAccessPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sqs:SendMessage
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                Resource: !GetAtt ProcessingQueue.Arn
+        - PolicyName: SNSPublishPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource: !Ref NotificationTopic
+
+  # Source S3 Bucket
+  SourceBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${AWS::StackName}-source-bucket-${AWS::AccountId}"
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: s3:ObjectCreated:*
+            Function: !GetAtt S3ToSQSProducer.Arn
+    DependsOn: S3InvokeLambdaPermission
+
+  # Destination S3 Bucket
+  DestinationBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${AWS::StackName}-destination-bucket-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # SQS Queue for processing
+  ProcessingQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${AWS::StackName}-processing-queue"
+      VisibilityTimeout: 300
+      MessageRetentionPeriod: 1209600 # 14 days
+
+  # SNS Topic for notifications
+  NotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${AWS::StackName}-notification-topic"
+
+  # First Lambda Function: S3 to SQS Producer
+  S3ToSQSProducer:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: s3-to-sqs-producer
+      Runtime: nodejs22.x
+      Handler: index.handler
+      Role: !GetAtt PhotoProcessorRole.Arn
+      Timeout: 60
+      Code:
+        S3Bucket: my-code-artifacts-01
+        S3Key: lambda1.zip
+      Environment:
+        Variables:
+          SQS_QUEUE_URL: !Ref ProcessingQueue
+      Description: Receives S3 events and sends messages to SQS queue
+
+  # Second Lambda Function: SQS Image Processor
+  SQSImageProcessor:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: sqs-image-processor
+      Runtime: nodejs22.x
+      Handler: index.handler
+      Role: !GetAtt PhotoProcessorRole.Arn
+      Timeout: 300
+      Code:
+        S3Bucket: my-code-artifacts-01
+        S3Key: lambda2.zip
+      Environment:
+        Variables:
+          DESTINATION_BUCKET: !Ref DestinationBucket
+          SNS_TOPIC_ARN: !Ref NotificationTopic
+      Description: Processes images from SQS messages and stores in destination bucket
+
+  # Lambda Permission for S3 to invoke first Lambda
+  S3InvokeLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt S3ToSQSProducer.Arn
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub "arn:aws:s3:::${AWS::StackName}-source-bucket-${AWS::AccountId}"
+
+  # Event Source Mapping for SQS to Lambda
+  SQSEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt ProcessingQueue.Arn
+      FunctionName: !Ref SQSImageProcessor
+      BatchSize: 10
+      MaximumBatchingWindowInSeconds: 5
+    DependsOn: PhotoProcessorRole
+
+Outputs:
+  SourceBucketName:
+    Description: Name of the source S3 bucket
+    Value: !Ref SourceBucket
+
+  DestinationBucketName:
+    Description: Name of the destination S3 bucket
+    Value: !Ref DestinationBucket
+
+  ProcessingQueueUrl:
+    Description: URL of the SQS processing queue
+    Value: !Ref ProcessingQueue
+
+  ProcessingQueueArn:
+    Description: ARN of the SQS processing queue
+    Value: !GetAtt ProcessingQueue.Arn
+
+  NotificationTopicArn:
+    Description: ARN of the SNS notification topic
+    Value: !Ref NotificationTopic
